@@ -2643,6 +2643,53 @@ log. Reconnects and staleness were not staged against the real service; the mock
   rust-analyzer, filled the 8 GiB container. These checks then ran one crate at a time at `-j 1` under a memory
   watchdog, peaking under 6 GiB.
 
+**Virtual clock rewinds across a restart ✅ done (2026-12-26, reported by the user)**
+- **Report:** [`exchange-simulator-clock-rewind-issue.md`](exchange-simulator-clock-rewind-issue.md). A running virtual
+  clock was saved only on a reset, a recovery and a clock change, so a restart resumed at the latest stamped event.
+  On a fast clock with no traffic since the last end-of-day events that is hours back (Sunday 19:00 instead of Monday
+  09:30 at 1440x), and the market stays closed until the session opens again.
+- **Corrections to the report:** recovery already took the later of the saved reading and the latest stamp (its fix
+  3). The exchange did handle SIGTERM; `docker stop` timed out because the server's graceful shutdown waits for
+  every open connection, and a market-data SSE stream never ends on its own.
+- **User decision (D21):** support both restart behaviours, `clock.restart: freeze | catch_up`, default `freeze`;
+  fix the payment gateway in the same step, as it shares the clock code and the bug.
+- **Delivered:**
+  - `simulator_kit::clock`: `ClockRestart` (`clock.restart`) with `resume_at` (saved reading, latest stamp, and with
+    `catch_up` the real time since the save at the saved speed, for a clock that was running), `StoredClock`,
+    `CLOCK_SAVE_INTERVAL` (1 s).
+  - `simulator_kit::outbox`: the shared migration `CLOCK_SAVES` (`virtual_clock.speed`, `saved_at`; NULL in older
+    rows, which then cannot catch up); `save_virtual_clock` takes the clock and stamps the real time;
+    `resume_virtual_clock`, the one recovery both services run.
+  - Exchange: migration 023 (the same statements); `Exchange::save_clock` from the tick every second of real time
+    while the clock runs, and from the exchange thread when it stops; recovery through the kit. The market-data
+    stream ends when shutdown starts (`App::closing_on`, passed to `with_graceful_shutdown` in `main`), so a
+    `docker stop` reaches the final save instead of being killed after its timeout.
+  - Gateway: `CLOCK_SAVES` as its sixth migration; `Gateway::save_clock` from the tick and from `App::shutdown`; a
+    following clock always resumes as `freeze` (the followed clock sets it at once).
+  - Both default configurations and READMEs document `clock.restart`. The OpenAPI documents are unchanged: the
+    behaviour is deployment configuration, not API, so the API version stays 0.6.0.
+  - Tests: kit unit tests for `resume_at`, the setting's parsing, the save round trip and both restart behaviours;
+    exchange `tests/clock.rs` (a quiet fast clock resumes where it stopped after a restart, the issue's regression;
+    the periodic save; catching up a second down as an hour, and a frozen clock not catching up),
+    `tests/market_data.rs` (a shutdown signal ends open streams); gateway `tests/payments.rs` (the periodic save and
+    both behaviours across restarts).
+- **Deviations:**
+  - rustc 1.100 rejects `map_err` on the router's infallible error as unreachable code (`scenario/runner.rs`,
+    already on main); replaced by an empty match so clippy passes.
+  - The gateway's health test expects schema version 6.
+  - **Found by the new tests:** recovery moved the configured clock to the saved reading before freezing it, so a
+    configured running clock resumed a fraction of a millisecond (times the speed) past a frozen clock's reading.
+    It is frozen first now (also in the old code, where it went unnoticed).
+- **Gates:** fmt, clippy (`-D warnings`; the exchange with `--features e2e`), doc for the kit, the gateway and the
+  exchange; `cargo test` of the kit (`--all-features`, 50 tests), the gateway (8 targets) and the exchange (`-j 1`,
+  45 targets, 348 tests) green. No OpenAPI document changed, so `api-specs/check.sh` was not needed.
+- **Mutation checks**, each made a test fail (all 9): no save in the exchange's tick; no save when the exchange
+  thread stops; `catch_up` ignored; a frozen clock catching up; market-data streams not ended on shutdown; no save
+  at the gateway's shutdown; no save in the gateway's tick; migration 023 differing from `CLOCK_SAVES`; the clock
+  moved before it is frozen on recovery.
+- **Not done:** the container itself was not rebuilt or stopped with `docker stop`; the shutdown path is covered
+  in-process (`App::closing_on` and `App::shutdown`).
+
 ## Suggested order
 
 1. Milestone 1 wrap-up: 1.1 now, then 1.2, then 1.3a–d.
@@ -2734,3 +2781,8 @@ Settled on 2026-10-18 (Milestone 6, accepted as proposed):
 - **D20 — forcing a payment outcome:** `POST /test/payments/{id}/outcome` rather than a test-only header on
   `POST /api/payments`, so the payment API and its OpenAPI description carry nothing test-only, and a test can force
   the outcome of a payment it did not create.
+
+Settled on 2026-12-26:
+- **D21 — where a restarted virtual clock resumes:** both behaviours, chosen by `clock.restart` in both simulators:
+  `freeze` (the default: simulated time stood still while the service was down) or `catch_up` (it kept running at
+  the clock's speed). Either way the clock never resumes before its saved reading or the latest event stamped from it.

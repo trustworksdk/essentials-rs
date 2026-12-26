@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use simulator_kit::clock::VirtualClock;
 use simulator_kit::outbox::{
     self, AttemptRow, DeliveryRecord, DeliveryStats, EVENT_COLUMNS, Outbox, event_row, write_events,
 };
@@ -730,31 +731,25 @@ impl Store {
         outbox::record_deliveries(&mut self.conn, results, now)
     }
 
-    /// The stored virtual clock reading and whether it was running, if a virtual clock was ever used.
-    pub fn virtual_clock(&self) -> rusqlite::Result<Option<(DateTime<Utc>, bool)>> {
+    /// The virtual clock's saved state, if a virtual clock was ever used.
+    pub fn virtual_clock(&self) -> rusqlite::Result<Option<simulator_kit::clock::StoredClock>> {
         outbox::virtual_clock(&self.conn)
     }
 
-    /// The latest `occurred_at` of the events the exchange and the simulator stamped from the clock. External
-    /// reports carry the reporter's own time, so they are left out.
-    pub fn latest_clock_stamp(&self) -> rusqlite::Result<Option<DateTime<Utc>>> {
-        outbox::latest_clock_stamp(&self.conn, events::EXTERNAL_SOURCE)
+    /// Saves the virtual clock's reading, running state and speed with the real time of the save.
+    pub fn save_virtual_clock(&self, clock: &VirtualClock) -> rusqlite::Result<()> {
+        outbox::save_virtual_clock(&self.conn, clock)
     }
 
-    pub fn save_virtual_clock(&self, now: DateTime<Utc>, running: bool) -> rusqlite::Result<()> {
-        outbox::save_virtual_clock(&self.conn, now, running)
-    }
-
-    /// Stores the virtual clock's reading with its `ClockChanged`, in one transaction.
+    /// Stores the virtual clock's state with its `ClockChanged`, in one transaction.
     pub fn commit_clock(
         &mut self,
-        now: DateTime<Utc>,
-        running: bool,
+        clock: &VirtualClock,
         event: &NewEvent,
         outbox: Outbox<'_>,
     ) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
-        outbox::save_virtual_clock(&tx, now, running)?;
+        outbox::save_virtual_clock(&tx, clock)?;
         write_events(&tx, std::slice::from_ref(event), &outbox)?;
         tx.commit()
     }

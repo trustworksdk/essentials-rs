@@ -51,7 +51,8 @@ struct StreamQuery {
 }
 
 /// Server-sent events: `event:` the message kind, `id:` its `mdSequence`, `data:` its JSON. The stream ends when the
-/// subscriber fell a whole buffer behind; reconnect, read the snapshot, and continue.
+/// subscriber fell a whole buffer behind (reconnect, read the snapshot, and continue), and when the service shuts
+/// down.
 async fn stream(
     State(state): State<AppState>,
     query: Result<Query<StreamQuery>, QueryRejection>,
@@ -84,11 +85,22 @@ async fn stream(
     };
     // Subscribe before answering, so nothing published after the response started is missed.
     let messages = crate::market_data::subscribe(sender.subscribe(), instruments, options);
-    let events = messages.map(|message| {
-        Ok(Event::default()
-            .event(message.kind)
-            .id(message.md_sequence.to_string())
-            .data(message.data.clone()))
-    });
+    let mut closing = state.closing.clone();
+    let closed = async move {
+        if let Some(closing) = closing.as_mut() {
+            // An error means the sender is gone: the service is stopping either way.
+            let _ = closing.wait_for(|closing| *closing).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    let events = messages
+        .map(|message| {
+            Ok(Event::default()
+                .event(message.kind)
+                .id(message.md_sequence.to_string())
+                .data(message.data.clone()))
+        })
+        .take_until(closed);
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

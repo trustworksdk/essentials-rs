@@ -7,6 +7,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
+use crate::clock::{Clock, ClockRestart, StoredClock, VirtualClock, wall_now};
 use crate::events::{EventEnvelope, NewEvent};
 use crate::ids::IdScheme;
 use crate::persistence::sql::{from_sql, json_column, parsed, timestamp, to_sql};
@@ -17,13 +18,19 @@ use crate::webhooks::{
 
 /// The shared tables as they stood when the kit was extracted, for a simulator's first migration: `events`,
 /// `webhook_subscriptions`, `webhook_deliveries`, `webhook_attempts` and `virtual_clock`. Later shared changes are
-/// migrations of their own, run after it: [`PARTICIPANT_FILTER`].
+/// migrations of their own, run after it: [`PARTICIPANT_FILTER`], [`CLOCK_SAVES`].
 pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// A migration both services run after [`SCHEMA`]'s tables exist: the subscription's participant filter (JSON array
 /// of participant IDs; NULL receives every event of its types).
 pub const PARTICIPANT_FILTER: &str = "ALTER TABLE webhook_subscriptions ADD COLUMN participants TEXT \
      CHECK (participants IS NULL OR (json_valid(participants) AND json_type(participants) = 'array'));";
+
+/// A migration both services run after [`SCHEMA`]'s tables exist: the virtual clock's speed and the real time of
+/// its save, so a restart can catch up on the time it was down (`clock.restart: catch_up`). NULL in a row saved
+/// before.
+pub const CLOCK_SAVES: &str = "ALTER TABLE virtual_clock ADD COLUMN speed REAL CHECK (speed IS NULL OR speed > 0); \
+     ALTER TABLE virtual_clock ADD COLUMN saved_at TEXT;";
 
 /// A recorded webhook attempt with its delivery's subscription and event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -514,14 +521,58 @@ pub fn record_deliveries(
     tx.commit()
 }
 
-/// The stored virtual clock reading and whether it was running, if a virtual clock was ever used.
-pub fn virtual_clock(conn: &Connection) -> rusqlite::Result<Option<(DateTime<Utc>, bool)>> {
+/// The virtual clock's saved state, if a virtual clock was ever used.
+pub fn virtual_clock(conn: &Connection) -> rusqlite::Result<Option<StoredClock>> {
     conn.query_row(
-        "SELECT now, running FROM virtual_clock WHERE id = 1",
+        "SELECT now, running, speed, saved_at FROM virtual_clock WHERE id = 1",
         [],
-        |row| Ok((parsed(row, 0)?, row.get(1)?)),
+        |row| {
+            Ok(StoredClock {
+                now: parsed(row, 0)?,
+                running: row.get(1)?,
+                speed: row.get(2)?,
+                saved_at: row
+                    .get::<_, Option<String>>(3)?
+                    .map(|_| parsed(row, 3))
+                    .transpose()?,
+            })
+        },
     )
     .optional()
+}
+
+/// Resumes `clock` after a restart from its saved state, if there is one (see [`ClockRestart::resume_at`]): moves
+/// it to the resumed reading when that is ahead of the configured start, then runs or freezes it as it was. Events
+/// from `external_source` carry a reporter's own time and do not count as stamps. The caller saves the result.
+pub fn resume_virtual_clock(
+    conn: &Connection,
+    clock: &VirtualClock,
+    restart: ClockRestart,
+    external_source: &str,
+) -> rusqlite::Result<()> {
+    let Some(stored) = virtual_clock(conn)? else {
+        return Ok(());
+    };
+    let latest = latest_clock_stamp(conn, external_source)?;
+    let at = restart.resume_at(&stored, latest, wall_now());
+    // A clock that was frozen is frozen before it is moved, so a configured running clock does not run on past the
+    // reading between the two.
+    if !stored.running {
+        clock.freeze();
+    }
+    // A refusal means the clock is already later, which is where it stays.
+    let _ = clock.set(at);
+    if stored.running {
+        clock.resume();
+    }
+    tracing::info!(
+        now = %clock.now(),
+        stored = %stored.now,
+        restart = ?restart,
+        running = stored.running,
+        "virtual clock resumed"
+    );
+    Ok(())
 }
 
 /// The latest `occurred_at` of the events the service stamped from its clock. Events from `external_source` carry
@@ -550,15 +601,18 @@ pub fn latest_clock_stamp(
         .transpose()
 }
 
-pub fn save_virtual_clock(
-    conn: &Connection,
-    now: DateTime<Utc>,
-    running: bool,
-) -> rusqlite::Result<()> {
+/// Saves `clock`'s reading, running state and speed with the real time of the save.
+pub fn save_virtual_clock(conn: &Connection, clock: &VirtualClock) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO virtual_clock (id, now, running) VALUES (1, ?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET now = excluded.now, running = excluded.running",
-        params![timestamp(now), running],
+        "INSERT INTO virtual_clock (id, now, running, speed, saved_at) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET now = excluded.now, running = excluded.running,
+                                            speed = excluded.speed, saved_at = excluded.saved_at",
+        params![
+            timestamp(clock.now()),
+            clock.is_running(),
+            clock.speed(),
+            timestamp(wall_now())
+        ],
     )
     .map(drop)
 }
@@ -818,11 +872,92 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         conn.execute_batch(PARTICIPANT_FILTER).unwrap();
+        conn.execute_batch(CLOCK_SAVES).unwrap();
         let schema = shared_schema(&conn).unwrap();
         assert_eq!(schema.len(), 10, "{schema:#?}");
         assert!(schema.iter().all(|s| !s.contains("--")));
         assert_eq!(next_event_sequence(&conn).unwrap(), 1);
         assert!(subscriptions(&conn).unwrap().is_empty());
+    }
+
+    fn clock_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(CLOCK_SAVES).unwrap();
+        conn
+    }
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(2030, 1, 14, hour, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn a_saved_clock_reads_back_with_its_speed_and_save_time() {
+        let conn = clock_db();
+        assert_eq!(virtual_clock(&conn).unwrap(), None);
+        let clock = VirtualClock::with_speed(at(9), false, 1440.0);
+        let before = wall_now();
+        save_virtual_clock(&conn, &clock).unwrap();
+        let stored = virtual_clock(&conn).unwrap().unwrap();
+        assert_eq!(
+            (stored.now, stored.running, stored.speed),
+            (at(9), false, Some(1440.0))
+        );
+        let saved_at = stored.saved_at.unwrap();
+        assert!(saved_at >= before && saved_at <= wall_now(), "{saved_at}");
+        // A row from before the columns existed reads without them.
+        conn.execute("UPDATE virtual_clock SET speed = NULL, saved_at = NULL", [])
+            .unwrap();
+        let old = virtual_clock(&conn).unwrap().unwrap();
+        assert_eq!((old.speed, old.saved_at), (None, None));
+    }
+
+    #[test]
+    fn a_restart_resumes_the_saved_clock_by_the_restart_setting() {
+        let conn = clock_db();
+        // Saved running at 1440x an hour of real time ago: catching up adds 60 simulated days.
+        conn.execute(
+            "INSERT INTO virtual_clock (id, now, running, speed, saved_at) VALUES (1, ?1, 1, 1440, ?2)",
+            params![timestamp(at(9)), timestamp(wall_now() - chrono::Duration::hours(1))],
+        )
+        .unwrap();
+        let fresh = || VirtualClock::with_speed(at(0), false, 1440.0);
+
+        let frozen = fresh();
+        resume_virtual_clock(&conn, &frozen, ClockRestart::Freeze, "external").unwrap();
+        assert!(frozen.is_running(), "runs as it did");
+        let now = frozen.now();
+        assert!(
+            now >= at(9) && now < at(9) + chrono::Duration::hours(1),
+            "{now}"
+        );
+
+        let caught_up = fresh();
+        resume_virtual_clock(&conn, &caught_up, ClockRestart::CatchUp, "external").unwrap();
+        let now = caught_up.now();
+        assert!(
+            now >= at(9) + chrono::Duration::days(60) && now < at(9) + chrono::Duration::days(61),
+            "{now}"
+        );
+
+        // A configured start ahead of the saved reading is kept.
+        let ahead = VirtualClock::with_speed(at(12), false, 1440.0);
+        resume_virtual_clock(&conn, &ahead, ClockRestart::Freeze, "external").unwrap();
+        assert!(ahead.now() >= at(12));
+
+        // Saved frozen: a configured running clock resumes exactly at the saved reading, frozen.
+        conn.execute("UPDATE virtual_clock SET running = 0", [])
+            .unwrap();
+        let running = VirtualClock::with_speed(at(0), true, 1_000_000.0);
+        resume_virtual_clock(&conn, &running, ClockRestart::CatchUp, "external").unwrap();
+        assert_eq!((running.now(), running.is_running()), (at(9), false));
+
+        // Nothing saved: the configured clock is left alone.
+        let empty = clock_db();
+        let untouched = fresh();
+        resume_virtual_clock(&empty, &untouched, ClockRestart::CatchUp, "external").unwrap();
+        assert_eq!((untouched.now(), untouched.is_running()), (at(0), false));
     }
 
     fn party(_event_type: &str, payload: &serde_json::Value) -> Vec<String> {

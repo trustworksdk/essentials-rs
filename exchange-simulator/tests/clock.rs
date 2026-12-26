@@ -252,6 +252,97 @@ async fn a_restart_on_a_fast_clock_continues_from_the_latest_stamp() {
     app.stop().await;
 }
 
+/// The virtual clock's saved row: its reading and the real time of the save.
+fn saved_clock(app: &TestApp) -> (DateTime<Utc>, Option<f64>, Option<String>) {
+    app.db()
+        .query_row(
+            "SELECT now, speed, saved_at FROM virtual_clock WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?.parse().unwrap(),
+                    row.get(1)?,
+                    row.get(2)?,
+                ))
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_running_clock_is_saved_while_the_service_runs() {
+    // An hour per real second, and nothing stamped: only the periodic save moves the stored reading.
+    let mut app = fast_app(3600.0).await;
+    let (at_start, speed, saved_at) = saved_clock(&app);
+    assert!(at_start - start() < chrono::Duration::minutes(30));
+    assert_eq!(speed, Some(3600.0));
+    assert!(saved_at.is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    let (saved, _, _) = saved_clock(&app);
+    assert!(
+        saved - start() >= chrono::Duration::minutes(45),
+        "saved about a second in: {saved}"
+    );
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn a_quiet_fast_clock_resumes_where_it_stopped_after_a_restart() {
+    // The reported rewind: nothing is stamped between the start and the stop, so the newest event cannot carry the
+    // clock forward; the reading saved at shutdown does.
+    let mut app = fast_app(3600.0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let before = time(&app.get("/test/clock").await.1["now"]);
+    assert!(
+        before - start() >= chrono::Duration::minutes(25),
+        "{before}"
+    );
+    app.stop().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    app.restart().await;
+    let after = time(&app.get("/test/clock").await.1["now"]);
+    assert!(after >= before, "rewound from {before} to {after}");
+    assert!(
+        after - before < chrono::Duration::minutes(45),
+        "freeze does not count the second down: {before} to {after}"
+    );
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn catching_up_counts_the_downtime_at_the_clock_speed() {
+    let mut app = TestApp::start_with(|c| {
+        c.clock.mode = ClockMode::Virtual;
+        c.clock.start = Some(start());
+        c.clock.running = true;
+        c.clock.speed = 3600.0;
+        c.clock.restart = exchange_simulator::clock::ClockRestart::CatchUp;
+    })
+    .await;
+    let before = time(&app.get("/test/clock").await.1["now"]);
+    app.stop().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    app.restart().await;
+    let after = time(&app.get("/test/clock").await.1["now"]);
+    assert!(
+        after - before >= chrono::Duration::hours(1),
+        "a second down is an hour: {before} to {after}"
+    );
+
+    // A frozen clock does not catch up: simulated time does not pass for it.
+    app.call(Method::POST, "/test/clock/freeze", None).await;
+    let frozen = time(&app.get("/test/clock").await.1["now"]);
+    app.stop().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    app.restart().await;
+    let (_, clock) = app.get("/test/clock").await;
+    assert_eq!(
+        (time(&clock["now"]), &clock["running"]),
+        (frozen, &json!(false))
+    );
+    app.stop().await;
+}
+
 #[tokio::test]
 async fn startup_refuses_a_speed_it_cannot_honour() {
     let config = TestApp::start().await.config.clone();

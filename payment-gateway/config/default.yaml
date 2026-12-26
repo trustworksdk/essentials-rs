@@ -75,6 +75,10 @@ clock:
   speed: 1
   # Mounts POST /api/clock/speed, /freeze and /resume without test control. GET /api/clock is always mounted.
   operator_control: false
+  # Virtual clock only: where a restart resumes simulated time, "freeze" (at the reading saved every second and at
+  # shutdown) or "catch_up" (that reading plus the downtime at the clock's speed), as in the exchange simulator. A
+  # following clock takes the followed clock's reading instead.
+  restart: "freeze"
 test_control:
   # Mounts /test/... Never enable outside test deployments.
   enabled: false

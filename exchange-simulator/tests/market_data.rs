@@ -507,6 +507,23 @@ async fn subscribers_and_messages_sent_and_conflated_are_counted_per_instrument(
 }
 
 #[tokio::test]
+async fn a_shutdown_signal_ends_open_streams() {
+    // A graceful shutdown waits for every open connection; a stream left open would hold a `docker stop` until its
+    // timeout kills the service, before the clock is saved.
+    let mut app = TestApp::start().await;
+    app.seed().await;
+    list(&app, "MDM3").await;
+    let mut open = Feed::open(&app, "?instruments=MDM3").await;
+    assert!(
+        !open.ended_within(Duration::from_millis(300)).await,
+        "open until the signal"
+    );
+    app.begin_shutdown().await;
+    assert!(open.ended_within(Duration::from_secs(5)).await);
+    app.stop().await;
+}
+
+#[tokio::test]
 async fn a_stream_closed_for_falling_behind_is_counted_under_its_instruments() {
     use exchange_simulator::metrics::{MARKET_DATA_STREAMS_CLOSED, MARKET_DATA_SUBSCRIBERS};
     let mut app = TestApp::start_with(|c| c.market_data.stream_buffer = 8).await;

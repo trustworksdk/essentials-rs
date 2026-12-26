@@ -52,6 +52,7 @@ with environment variables such as `EXCHANGE__SERVER__BIND=0.0.0.0:9000`. Settin
 | `clock.mode` | `system` | `virtual` gives a controllable clock for domain time (see Test control) |
 | `clock.start` / `clock.running` | unset / `false` | Virtual clock only: first reading (default: real time at first start); start running instead of frozen |
 | `clock.speed` | `1` | Virtual clock only: simulated seconds per real second while it runs, more than 0 and at most 1000000 (1440: a day a minute). The system clock refuses any other value than 1 |
+| `clock.restart` | `freeze` | Virtual clock only: where a restart resumes simulated time, `freeze` (where it stopped) or `catch_up` (as if it had kept running while down) (see Test control, "It never moves backwards") |
 | `test_control.enabled` | `false` | Mounts `/test/...`. Never enable outside test deployments |
 | `database.mode` | `durable` | `durable`, `fast` or `memory` (see Persistence modes) |
 | `database.path` | `data/exchange.db` | SQLite file (WAL mode); unused in `memory` mode |
@@ -1096,10 +1097,15 @@ The `/test/clock` routes change the clock only with `clock.mode: virtual`; with 
 `409 clock_not_virtual`.
 - **What the virtual clock stamps:** domain time: order `createdAt`/`updatedAt`, `executedAt`, event `occurredAt`,
   settlement dates and clearing cutoffs.
-- **It never moves backwards.** Its state is stored, so a restart resumes simulated time where it was: at the stored
-  reading or the latest event the exchange or the simulator stamped, whichever is later. Running or frozen is kept;
-  the speed is the configured one again (a speed changed through `/api/clock/speed` or `/test/clock/speed` lasts until
-  a restart or reset).
+- **It never moves backwards.** Its state is stored, so a restart resumes simulated time where it was. A running
+  clock's reading is saved every second of real time and once more at shutdown (a `docker stop` ends open market-data
+  streams so the service gets that far), a frozen one at every change. A restart resumes at the saved reading or the
+  latest event the exchange or the simulator stamped, whichever is later; a crash loses at most the last second of
+  real time times the speed. With `clock.restart: catch_up` a clock that was running also counts the downtime: it
+  resumes at the saved reading plus the real time since that save at the speed it had, as if it had never stopped,
+  and the business-day closes, settlement steps and expiries that fell due in between happen at startup (at 1440x an
+  hour down is 60 simulated days). Running or frozen is kept; the speed is the configured one again (a speed changed
+  through `/api/clock/speed` or `/test/clock/speed` lasts until a restart or reset).
 - **Speed:** a running virtual clock moves `clock.speed` simulated seconds per real second. Everything on domain time
   follows: order and event timestamps, T+N business days and weekends. With `speed: 1440`, `running: true` and the
   T+1 default, a trade made at 09:00 settles at the next midnight, about 37 real seconds later, with no clock calls.

@@ -43,7 +43,7 @@ async fn serve() -> anyhow::Result<()> {
         .with_context(|| format!("binding {}", config.server.bind))?;
     tracing::info!(address = %listener.local_addr()?, "exchange simulator listening");
     axum::serve(listener, app.router.clone())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(app.closing_on(shutdown_signal()))
         .await?;
     app.shutdown().await;
     tracing::info!("shut down");
