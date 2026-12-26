@@ -26,6 +26,8 @@ pub struct App {
     exchange_thread: JoinHandle<()>,
     background: Vec<tokio::task::JoinHandle<()>>,
     stop: watch::Sender<bool>,
+    /// Ends the market-data streams when shutdown starts (see [`App::closing_on`]).
+    closing: watch::Sender<bool>,
 }
 
 impl App {
@@ -114,6 +116,7 @@ impl App {
                         config.clock.speed,
                     )
                 }),
+                clock_restart: config.clock.restart,
                 simulation_id: config.events.simulation_id.clone(),
                 delivery_signal: Some(delivery_signal.clone()),
                 settlement: config.settlement_simulator_policy().map(|mut policy| {
@@ -175,6 +178,7 @@ impl App {
         )
         .context("starting exchange thread")?;
         let (stop, stopped) = watch::channel(false);
+        let (closing, closing_streams) = watch::channel(false);
         let mut background = vec![DeliveryWorker::spawn(
             dispatcher.clone(),
             delivery_signal,
@@ -206,7 +210,7 @@ impl App {
             mode,
             config.business_calendar().map_err(anyhow::Error::msg)?,
         )
-        .with_market_data(market_data, stream_options);
+        .with_market_data(market_data, stream_options, closing_streams);
         let mut router = api::router(state.clone()).merge(simulator_kit::api::clock::router(
             state.clone(),
             config.clock.operator_control,
@@ -227,7 +231,23 @@ impl App {
             exchange_thread,
             background,
             stop,
+            closing,
         })
+    }
+
+    /// Waits for `signal`, then ends the open market-data streams, so a graceful shutdown waiting on it is not held
+    /// open by subscribers (a `docker stop` would otherwise run out its timeout and kill the service before
+    /// [`App::shutdown`] saves the clock). Pass it to `with_graceful_shutdown`.
+    pub fn closing_on(
+        &self,
+        signal: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let closing = self.closing.clone();
+        async move {
+            signal.await;
+            tracing::info!("shutting down");
+            closing.send_replace(true);
+        }
     }
 
     /// The database's location: its file path, or in `memory` mode a SQLite URI that other connections in this process

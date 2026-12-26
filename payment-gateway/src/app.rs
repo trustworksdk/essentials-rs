@@ -22,6 +22,8 @@ pub struct App {
     location: String,
     background: Vec<tokio::task::JoinHandle<()>>,
     stop: watch::Sender<bool>,
+    /// For the last clock save at shutdown.
+    writer: Writer,
 }
 
 impl App {
@@ -89,6 +91,7 @@ impl App {
                         false,
                     )),
                 },
+                clock_restart: config.clock.restart,
                 currencies,
                 payments,
                 statements,
@@ -127,7 +130,7 @@ impl App {
             tracing::info!(url = %follow.url, "the clock follows another simulator's");
             background.push(spawn_follower(writer.clone(), follow, stopped));
         }
-        let state = AppState::new(writer, reader, metrics, mode);
+        let state = AppState::new(writer.clone(), reader, metrics, mode);
         let mut router = api::router(state.clone()).merge(simulator_kit::api::clock::router(
             state.clone(),
             config.clock.operator_control,
@@ -146,6 +149,7 @@ impl App {
             location,
             background,
             stop,
+            writer,
         })
     }
 
@@ -154,13 +158,17 @@ impl App {
         &self.location
     }
 
-    /// Stops the background tasks (the delivery worker after its current batch).
+    /// Stops the background tasks (the delivery worker after its current batch), then saves the virtual clock's last
+    /// reading so a restart resumes where it stopped.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         for task in self.background {
             if let Err(error) = task.await {
                 tracing::error!(%error, "background task failed");
             }
+        }
+        if let Err(error) = self.writer.run(Gateway::save_clock).await {
+            tracing::error!(%error, "saving the virtual clock at shutdown failed");
         }
     }
 }

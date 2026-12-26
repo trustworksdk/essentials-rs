@@ -88,6 +88,7 @@ impl TestApp {
                 speed: 1.0,
                 operator_control: false,
                 follow: None,
+                restart: Default::default(),
             },
             ids: IdsConfig::default(),
             settlement: SettlementConfig::default(),
@@ -113,6 +114,15 @@ impl TestApp {
         if let Some(app) = self.app.take() {
             app.shutdown().await;
         }
+    }
+
+    /// What a shutdown signal does before the server stops serving: ends the open market-data streams.
+    pub async fn begin_shutdown(&self) {
+        self.app
+            .as_ref()
+            .expect("running")
+            .closing_on(std::future::ready(()))
+            .await;
     }
 
     pub fn router(&self) -> axum::Router {

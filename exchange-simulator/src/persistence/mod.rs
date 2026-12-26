@@ -39,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/020_trade_corrections.sql"),
     include_str!("../../migrations/021_fees.sql"),
     include_str!("../../migrations/022_corporate_actions.sql"),
+    include_str!("../../migrations/023_virtual_clock_saves.sql"),
 ];
 
 /// A fresh name for an in-memory exchange database (see [`simulator_kit::persistence::memory_location`]).
@@ -91,11 +92,14 @@ mod tests {
         shared
             .execute_batch(simulator_kit::outbox::PARTICIPANT_FILTER)
             .unwrap();
+        shared
+            .execute_batch(simulator_kit::outbox::CLOCK_SAVES)
+            .unwrap();
         assert_eq!(
             simulator_kit::outbox::shared_schema(&exchange).unwrap(),
             simulator_kit::outbox::shared_schema(&shared).unwrap(),
-            "the exchange's events, webhook and virtual clock tables differ from simulator_kit::outbox::SCHEMA and \
-             PARTICIPANT_FILTER"
+            "the exchange's events, webhook and virtual clock tables differ from simulator_kit::outbox::SCHEMA, \
+             PARTICIPANT_FILTER and CLOCK_SAVES"
         );
     }
 

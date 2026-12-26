@@ -8,7 +8,7 @@ use simulator_kit::calendar::CutoffCalendar;
 use simulator_kit::ids::IdScheme;
 use simulator_kit::persistence::PersistenceMode;
 
-pub use simulator_kit::clock::{ClockConfig, ClockMode, FollowConfig};
+pub use simulator_kit::clock::{ClockConfig, ClockMode, ClockRestart, FollowConfig};
 pub use simulator_kit::webhooks::{SubscriptionConfig, WebhooksConfig};
 
 use crate::money::{Currencies, parse_amount};

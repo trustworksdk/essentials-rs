@@ -315,6 +315,67 @@ pub struct ClockConfig {
     /// `follow` mode only: whose clock to follow.
     #[serde(default)]
     pub follow: Option<FollowConfig>,
+    /// Virtual clock only: where a restart resumes simulated time (see [`ClockRestart`]).
+    #[serde(default)]
+    pub restart: ClockRestart,
+}
+
+/// Where a virtual clock resumes after a restart (`clock.restart`). Either way it never resumes before its last
+/// stored reading, nor before the latest event stamped from it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockRestart {
+    /// Simulated time stood still while the service was down: the clock resumes at the reading it was last saved
+    /// with (on shutdown, or at most [`CLOCK_SAVE_INTERVAL`] of real time before a crash).
+    #[default]
+    Freeze,
+    /// Simulated time kept running while the service was down: a clock that was running resumes at its last saved
+    /// reading plus the real time since that save at the speed it had, as if it had never stopped. What fell due in
+    /// between (business-day closes, settlement, expiries) happens at startup.
+    CatchUp,
+}
+
+impl ClockRestart {
+    /// The reading a clock resumes at: `stored` (its last saved state), moved on to the `latest` event stamped from
+    /// it, and with [`ClockRestart::CatchUp`] by the real time from the save to `wall_now` at the stored speed. A row
+    /// saved before the save time was recorded cannot catch up.
+    pub fn resume_at(
+        self,
+        stored: &StoredClock,
+        latest: Option<DateTime<Utc>>,
+        wall_now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        let mut at = latest.map_or(stored.now, |latest| latest.max(stored.now));
+        if self == Self::CatchUp
+            && stored.running
+            && let (Some(saved_at), Some(speed)) = (stored.saved_at, stored.speed)
+            && let Ok(down) = (wall_now - saved_at).to_std()
+        {
+            let caught_up = std::time::Duration::try_from_secs_f64(down.as_secs_f64() * speed)
+                .ok()
+                .and_then(|d| chrono::Duration::from_std(d).ok())
+                .and_then(|d| stored.now.checked_add_signed(d));
+            if let Some(caught_up) = caught_up {
+                at = at.max(caught_up);
+            }
+        }
+        at
+    }
+}
+
+/// How often, in real time, a running virtual clock's reading is saved while the service runs, so a crash loses at
+/// most this much real time (times the speed) of simulated time.
+pub const CLOCK_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A virtual clock's saved state (the `virtual_clock` row).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoredClock {
+    pub now: DateTime<Utc>,
+    pub running: bool,
+    /// The speed it ran at; absent in a row saved before the speed was recorded.
+    pub speed: Option<f64>,
+    /// The real time of the save; absent in a row saved before it was recorded.
+    pub saved_at: Option<DateTime<Utc>>,
 }
 
 /// Following another simulator's clock (`clock.mode: follow`): its `GET /api/clock`, polled.
@@ -433,5 +494,86 @@ mod tests {
         let other = clock.clone();
         clock.advance(chrono::Duration::hours(1)).unwrap();
         assert_eq!(other.now(), start() + chrono::Duration::hours(1));
+    }
+
+    fn stored(running: bool) -> StoredClock {
+        StoredClock {
+            now: start(),
+            running,
+            speed: Some(1440.0),
+            saved_at: Some(start() - chrono::Duration::days(400)),
+        }
+    }
+
+    #[test]
+    fn freeze_resumes_at_the_saved_reading_or_the_latest_stamp() {
+        let wall = stored(true).saved_at.unwrap() + chrono::Duration::seconds(60);
+        assert_eq!(
+            ClockRestart::Freeze.resume_at(&stored(true), None, wall),
+            start()
+        );
+        let earlier = start() - chrono::Duration::hours(1);
+        assert_eq!(
+            ClockRestart::Freeze.resume_at(&stored(true), Some(earlier), wall),
+            start(),
+            "never before the saved reading"
+        );
+        let later = start() + chrono::Duration::hours(1);
+        assert_eq!(
+            ClockRestart::Freeze.resume_at(&stored(true), Some(later), wall),
+            later,
+            "never before the latest stamp"
+        );
+    }
+
+    #[test]
+    fn catch_up_adds_the_downtime_at_the_stored_speed() {
+        let wall = stored(true).saved_at.unwrap() + chrono::Duration::seconds(60);
+        assert_eq!(
+            ClockRestart::CatchUp.resume_at(&stored(true), None, wall),
+            start() + chrono::Duration::days(1),
+            "a minute down at 1440x is a day"
+        );
+        let later = start() + chrono::Duration::days(2);
+        assert_eq!(
+            ClockRestart::CatchUp.resume_at(&stored(true), Some(later), wall),
+            later
+        );
+        assert_eq!(
+            ClockRestart::CatchUp.resume_at(&stored(false), None, wall),
+            start(),
+            "a frozen clock stays where it was"
+        );
+        let old_row = StoredClock {
+            saved_at: None,
+            ..stored(true)
+        };
+        assert_eq!(
+            ClockRestart::CatchUp.resume_at(&old_row, None, wall),
+            start(),
+            "no save time, no catching up"
+        );
+        let before_save = stored(true).saved_at.unwrap() - chrono::Duration::seconds(5);
+        assert_eq!(
+            ClockRestart::CatchUp.resume_at(&stored(true), None, before_save),
+            start(),
+            "real time stepping back adds nothing"
+        );
+    }
+
+    #[test]
+    fn the_restart_setting_defaults_to_freeze_and_reads_snake_case() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            #[serde(default)]
+            restart: ClockRestart,
+        }
+        let parse = |text: &str| serde_json::from_str::<Wrapper>(text).map(|w| w.restart);
+        assert_eq!(parse("{}").unwrap(), ClockRestart::Freeze);
+        assert_eq!(
+            parse(r#"{"restart":"catch_up"}"#).unwrap(),
+            ClockRestart::CatchUp
+        );
+        assert!(parse(r#"{"restart":"rewind"}"#).is_err());
     }
 }

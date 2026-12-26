@@ -122,6 +122,7 @@ fn sandbox_config(scenario: &Scenario, base: &Config, dir: &std::path::Path) -> 
         speed: 1.0,
         operator_control: false,
         follow: None,
+        restart: Default::default(),
     };
     config.ids = IdsConfig {
         mode: IdMode::Deterministic,
@@ -201,7 +202,7 @@ impl Runner {
             .clone()
             .oneshot(request)
             .await
-            .map_err(|e| e.to_string())?;
+            .unwrap_or_else(|never| match never {});
         let status = response.status().as_u16();
         let bytes = response
             .into_body()

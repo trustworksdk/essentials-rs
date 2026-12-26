@@ -492,6 +492,10 @@ fn run(mut exchange: Exchange, mut rx: mpsc::Receiver<Queued>, grouping: GroupCo
         }
         exchange.store().request_checkpoint_if_due();
     }
+    // Every sender is gone: the service is stopping. The clock's last reading lets a restart resume where it stopped.
+    if let Err(error) = exchange.save_clock() {
+        tracing::error!(%error, "saving the virtual clock at shutdown failed");
+    }
     tracing::info!("exchange thread stopped");
 }
 

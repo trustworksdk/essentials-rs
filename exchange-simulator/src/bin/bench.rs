@@ -695,6 +695,7 @@ impl Service {
                 speed: 1.0,
                 operator_control: false,
                 follow: None,
+                restart: Default::default(),
             },
             ids: IdsConfig::default(),
             settlement: SettlementConfig::default(),

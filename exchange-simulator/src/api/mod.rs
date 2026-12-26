@@ -41,6 +41,9 @@ pub struct AppState {
         crate::market_data::Sender,
         crate::market_data::StreamOptions,
     )>,
+    /// Turns true when the service starts shutting down; open market-data streams end then, so the server's graceful
+    /// shutdown does not wait for subscribers to leave.
+    closing: Option<tokio::sync::watch::Receiver<bool>>,
     /// The business-day calendar `GET /api/calendar` describes (SR-35).
     calendar: simulator_kit::calendar::CutoffCalendar,
 }
@@ -60,17 +63,20 @@ impl AppState {
             metrics,
             persistence,
             market_data: None,
+            closing: None,
             calendar,
         }
     }
 
-    /// Serves `GET /api/marketdata/stream` from `sender`.
+    /// Serves `GET /api/marketdata/stream` from `sender`. Streams end when `closing` turns true.
     pub fn with_market_data(
         mut self,
         sender: crate::market_data::Sender,
         options: crate::market_data::StreamOptions,
+        closing: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         self.market_data = Some((sender, options));
+        self.closing = Some(closing);
         self
     }
 

@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use rusqlite::Connection;
-use simulator_kit::clock::{Clock, ClockError, SystemClock, VirtualClock, wall_now};
+use simulator_kit::clock::{
+    CLOCK_SAVE_INTERVAL, Clock, ClockError, ClockRestart, SystemClock, VirtualClock, wall_now,
+};
 pub use simulator_kit::clock::{ClockChange, ClockState};
 use simulator_kit::events::NewEvent;
 use simulator_kit::ids::IdScheme;
@@ -96,6 +98,9 @@ pub struct GatewayOptions {
     /// Domain time; ignored when `virtual_clock` is set.
     pub clock: Box<dyn Clock + Send>,
     pub virtual_clock: Option<VirtualClock>,
+    /// Where recovery resumes `virtual_clock` (see [`ClockRestart`]). A following clock takes the followed clock's
+    /// reading at once, so it always resumes frozen-style.
+    pub clock_restart: ClockRestart,
     pub currencies: Currencies,
     pub payments: PaymentPolicy,
     pub statements: Option<StatementPolicy>,
@@ -148,6 +153,8 @@ pub struct Gateway {
     clock: Box<dyn Clock + Send>,
     virtual_clock: Option<VirtualClock>,
     clock_start: Option<(DateTime<Utc>, bool, f64)>,
+    /// When the virtual clock was last saved, in real time (see [`Gateway::save_clock`]).
+    clock_saved: std::time::Instant,
     currencies: Currencies,
     policy: PaymentPolicy,
     statements: Option<Statements>,
@@ -191,20 +198,15 @@ impl Gateway {
             .as_ref()
             .map(|c| (c.now(), c.is_running(), c.speed()));
         if let Some(virtual_clock) = &options.virtual_clock {
-            // Simulated time continues where it was: from the stored reading, or the latest event stamped since.
-            if let Some((stored, running)) = outbox::virtual_clock(&conn)? {
-                let latest =
-                    outbox::latest_clock_stamp(&conn, "")?.map_or(stored, |at| at.max(stored));
-                if latest > virtual_clock.now() {
-                    virtual_clock.set(latest)?;
-                }
-                if running {
-                    virtual_clock.resume();
-                } else {
-                    virtual_clock.freeze();
-                }
-            }
-            outbox::save_virtual_clock(&conn, virtual_clock.now(), virtual_clock.is_running())?;
+            // Simulated time continues where it was (or, catching up, where it would be): from the saved reading, or
+            // the latest event stamped since.
+            let restart = if options.follow {
+                ClockRestart::Freeze
+            } else {
+                options.clock_restart
+            };
+            outbox::resume_virtual_clock(&conn, virtual_clock, restart, "")?;
+            outbox::save_virtual_clock(&conn, virtual_clock)?;
             clock = Box::new(virtual_clock.clone());
         }
         store::date_undated_payments(&conn, &options.payments.calendar)?;
@@ -223,6 +225,7 @@ impl Gateway {
             clock,
             virtual_clock: options.virtual_clock,
             clock_start,
+            clock_saved: std::time::Instant::now(),
             currencies: options.currencies,
             policy: options.payments,
             statements: None,
@@ -442,10 +445,26 @@ impl Gateway {
         Ok(())
     }
 
+    /// Saves a running virtual clock's reading, so a restart resumes from it rather than from its last change. The
+    /// tick does this every [`CLOCK_SAVE_INTERVAL`] of real time, and [`crate::app::App::shutdown`] once more. A
+    /// frozen clock's reading only moves with a change, which saves it.
+    pub fn save_clock(&mut self) -> Result<(), GatewayError> {
+        if let Some(clock) = &self.virtual_clock
+            && clock.is_running()
+        {
+            outbox::save_virtual_clock(&self.conn, clock)?;
+        }
+        self.clock_saved = std::time::Instant::now();
+        Ok(())
+    }
+
     /// Everything due by now on domain time, in time order: payment transitions, and statements at each cutoff (and
     /// late ones when due). Before each statement, the transitions due by its instant run first, so a statement holds
     /// every booking made before its cutoff. Returns the number of events.
     pub fn tick(&mut self) -> Result<usize, GatewayError> {
+        if self.clock_saved.elapsed() >= CLOCK_SAVE_INTERVAL {
+            self.save_clock()?;
+        }
         let mut total = 0;
         loop {
             let now = self.now();
@@ -670,13 +689,8 @@ impl Gateway {
                 schema_version: SCHEMA_VERSION,
                 parties: None,
             };
-            store::commit_clock(
-                &mut self.conn,
-                clock.now(),
-                clock.is_running(),
-                &event,
-                outbox,
-            )?;
+            store::commit_clock(&mut self.conn, clock, &event, outbox)?;
+            self.clock_saved = std::time::Instant::now();
             self.next_event_sequence = next;
             ::metrics::counter!(crate::metrics::EVENTS, "event_type" => event.event_type)
                 .increment(1);
@@ -697,7 +711,8 @@ impl Gateway {
             (&self.virtual_clock, self.clock_start)
         {
             clock.reset(start, running, speed);
-            outbox::save_virtual_clock(&self.conn, clock.now(), clock.is_running())?;
+            outbox::save_virtual_clock(&self.conn, clock)?;
+            self.clock_saved = std::time::Instant::now();
         }
         let now = self.now();
         if let Some(statements) = &mut self.statements {
@@ -810,6 +825,7 @@ impl Default for GatewayOptions {
             ids: IdScheme::Random,
             clock: Box::new(SystemClock),
             virtual_clock: None,
+            clock_restart: ClockRestart::Freeze,
             currencies: config.currencies().expect("valid defaults"),
             payments: config.payment_policy().expect("valid defaults"),
             statements: None,

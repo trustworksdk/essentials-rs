@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{BookError, BookUpdate, Clock, IdScheme, MatchContext, OrderBook};
 use crate::clearing::{ClearingPolicy, StoredStatement};
-use crate::clock::{ClockError, SystemClock, VirtualClock};
+use crate::clock::{CLOCK_SAVE_INTERVAL, ClockError, ClockRestart, SystemClock, VirtualClock};
 use crate::domain::{
     Execution, ExecutionStatus, IdentifierPolicy, Instrument, InstrumentChange, InstrumentError,
     InstrumentId, Order, OrderStatus, OrderType, Participant, ParticipantId, Side, TimeInForce,
@@ -190,6 +190,8 @@ pub struct ExchangeOptions {
     pub clock: Box<dyn Clock + Send>,
     /// A controllable clock for domain time. Its state is persisted, and recovery resumes from the stored reading.
     pub virtual_clock: Option<VirtualClock>,
+    /// Where recovery resumes `virtual_clock` (see [`ClockRestart`]).
+    pub clock_restart: ClockRestart,
     /// Stamped on every event as `simulationId`.
     pub simulation_id: Option<String>,
     /// Notified after a commit that created webhook deliveries, so the delivery worker need not wait for its poll.
@@ -299,6 +301,7 @@ impl Default for ExchangeOptions {
             ids: IdScheme::Random,
             clock: Box::new(SystemClock),
             virtual_clock: None,
+            clock_restart: ClockRestart::Freeze,
             simulation_id: None,
             delivery_signal: None,
             settlement: None,
@@ -353,6 +356,8 @@ pub struct Exchange {
     delivery_signal: Option<Arc<tokio::sync::Notify>>,
     /// The virtual clock's first reading and whether it started running: where a reset puts it.
     clock_start: Option<(DateTime<Utc>, bool, f64)>,
+    /// When the virtual clock was last saved, in real time (see [`Exchange::save_clock`]).
+    clock_saved: std::time::Instant,
     /// Counts resets. Delivery claims carry it, so results for deliveries claimed before a reset are dropped.
     epoch: u64,
     /// The open commit group: what its commands wrote, reported once the group is durable.
@@ -556,23 +561,15 @@ impl Exchange {
             .as_ref()
             .map(|c| (c.now(), c.is_running(), c.speed()));
         if let Some(virtual_clock) = &options.virtual_clock {
-            // Simulated time continues where it was; it never jumps back to the configured start. A running clock's
-            // stored reading is from its last change, so it can be behind what was stamped since (by a lot on a fast
-            // clock): it continues from the latest stamp instead.
-            if let Some((stored, running)) = store.virtual_clock()? {
-                let latest = store
-                    .latest_clock_stamp()?
-                    .map_or(stored, |at| at.max(stored));
-                if latest > virtual_clock.now() {
-                    virtual_clock.set(latest)?;
-                }
-                if running {
-                    virtual_clock.resume()
-                } else {
-                    virtual_clock.freeze()
-                }
-            }
-            store.save_virtual_clock(virtual_clock.now(), virtual_clock.is_running())?;
+            // Simulated time continues where it was (or, catching up, where it would be); it never jumps back to the
+            // configured start, nor before anything stamped from it.
+            simulator_kit::outbox::resume_virtual_clock(
+                store.connection(),
+                virtual_clock,
+                options.clock_restart,
+                events::EXTERNAL_SOURCE,
+            )?;
+            store.save_virtual_clock(virtual_clock)?;
             clock = Box::new(virtual_clock.clone());
         }
         if released > 0 {
@@ -599,6 +596,7 @@ impl Exchange {
             simulation_id: options.simulation_id,
             delivery_signal: options.delivery_signal,
             clock_start,
+            clock_saved: std::time::Instant::now(),
             epoch: 0,
             group: None,
             declared_instruments: options.instruments,
@@ -1732,8 +1730,8 @@ impl Exchange {
             (&self.virtual_clock, self.clock_start)
         {
             clock.reset(start, running, speed);
-            self.store
-                .save_virtual_clock(clock.now(), clock.is_running())?;
+            self.store.save_virtual_clock(clock)?;
+            self.clock_saved = std::time::Instant::now();
         }
         let now = self.now();
         if let Some(days) = &mut self.days {
@@ -1783,11 +1781,27 @@ impl Exchange {
         Ok(retried)
     }
 
+    /// Saves a running virtual clock's reading, so a restart resumes from it rather than from its last change. The
+    /// tick does this every [`CLOCK_SAVE_INTERVAL`] of real time, and the exchange thread once more when it stops. A
+    /// frozen clock's reading only moves with a change, which saves it.
+    pub fn save_clock(&mut self) -> Result<(), ExchangeError> {
+        if let Some(clock) = &self.virtual_clock
+            && clock.is_running()
+        {
+            self.store.save_virtual_clock(clock)?;
+        }
+        self.clock_saved = std::time::Instant::now();
+        Ok(())
+    }
+
     /// Everything due by now on domain time, in time order: settlement transitions, each business day's close, and
     /// clearing statements at each cutoff (and late ones when due). Before each instant, the settlement transitions
     /// due by it run first, so the event log stays in time order across a large clock move; at a cutoff the day closes
     /// before its statements are issued. Returns the number of events.
     pub fn tick(&mut self) -> Result<usize, ExchangeError> {
+        if self.clock_saved.elapsed() >= CLOCK_SAVE_INTERVAL {
+            self.save_clock()?;
+        }
         let mut total = 0;
         loop {
             let now = self.now();
@@ -2202,8 +2216,8 @@ impl Exchange {
                 schema_version: events::SCHEMA_VERSION,
                 parties: self.webhooks.parties(),
             };
-            self.store
-                .commit_clock(clock.now(), clock.is_running(), &event, outbox)?;
+            self.store.commit_clock(&clock, &event, outbox)?;
+            self.clock_saved = std::time::Instant::now();
             self.next_event_sequence = next;
             ::metrics::counter!(crate::metrics::EVENTS, "event_type" => event.event_type)
                 .increment(1);

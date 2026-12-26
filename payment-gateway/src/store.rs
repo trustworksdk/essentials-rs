@@ -19,6 +19,7 @@ pub const MIGRATIONS: &[&str] = &[
     simulator_kit::outbox::PARTICIPANT_FILTER,
     include_str!("../migrations/004_forced_outcomes.sql"),
     include_str!("../migrations/005_value_dates.sql"),
+    simulator_kit::outbox::CLOCK_SAVES,
 ];
 
 const PAYMENT_COLUMNS: &str = "id, sequence, idempotency_key, type, account_id, iban, holder_name, amount_minor, \
@@ -113,16 +114,15 @@ fn upsert_payment(conn: &Connection, p: &Payment) -> rusqlite::Result<()> {
     .map(drop)
 }
 
-/// Stores the virtual clock's reading with its `ClockChanged` (and outbox rows), atomically.
+/// Stores the virtual clock's state with its `ClockChanged` (and outbox rows), atomically.
 pub fn commit_clock(
     conn: &mut Connection,
-    now: DateTime<Utc>,
-    running: bool,
+    clock: &simulator_kit::clock::VirtualClock,
     event: &NewEvent,
     outbox: Outbox<'_>,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    simulator_kit::outbox::save_virtual_clock(&tx, now, running)?;
+    simulator_kit::outbox::save_virtual_clock(&tx, clock)?;
     simulator_kit::outbox::write_events(&tx, std::slice::from_ref(event), &outbox)?;
     tx.commit()
 }

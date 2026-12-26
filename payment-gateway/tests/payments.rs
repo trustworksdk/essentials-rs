@@ -192,6 +192,56 @@ async fn a_failed_payment_has_a_reason_and_a_returned_one_is_reversed_business_d
     app.stop().await;
 }
 
+fn clock_now(clock: &Value) -> chrono::DateTime<chrono::Utc> {
+    clock["now"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_running_clock_is_saved_and_resumes_by_the_restart_setting() {
+    // An hour per real second, and nothing stamped: only the clock saves carry it across a restart.
+    let mut app = TestApp::start_with(|c| {
+        c.clock.running = true;
+        c.clock.speed = 3600.0;
+    })
+    .await;
+    let start: chrono::DateTime<chrono::Utc> = common::START.parse().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let saved: String = app
+        .db()
+        .query_row("SELECT now FROM virtual_clock", [], |row| row.get(0))
+        .unwrap();
+    let saved: chrono::DateTime<chrono::Utc> = saved.parse().unwrap();
+    assert!(
+        saved - start >= chrono::Duration::minutes(45),
+        "saved while running: {saved}"
+    );
+
+    // freeze (the default): where it stopped, the downtime not counted.
+    let before = clock_now(&app.get("/api/clock").await.1);
+    app.stop().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    app.restart().await;
+    let after = clock_now(&app.get("/api/clock").await.1);
+    assert!(after >= before, "rewound from {before} to {after}");
+    assert!(
+        after - before < chrono::Duration::minutes(45),
+        "{before} to {after}"
+    );
+
+    // catch_up: a second down is an hour.
+    app.config.clock.restart = payment_gateway::config::ClockRestart::CatchUp;
+    let before = clock_now(&app.get("/api/clock").await.1);
+    app.stop().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    app.restart().await;
+    let after = clock_now(&app.get("/api/clock").await.1);
+    assert!(
+        after - before >= chrono::Duration::hours(1),
+        "{before} to {after}"
+    );
+    app.stop().await;
+}
+
 #[tokio::test]
 async fn a_pending_payment_survives_a_restart_and_completes_once() {
     let mut app = TestApp::start().await;
@@ -337,7 +387,7 @@ async fn the_clock_reset_and_health_behave_as_in_the_exchange() {
     let (_, health) = app.get("/health").await;
     assert_eq!(
         health,
-        json!({ "status": "ok", "schemaVersion": 5, "persistence": "durable" })
+        json!({ "status": "ok", "schemaVersion": 6, "persistence": "durable" })
     );
     let (_, clock) = app.get("/test/clock").await;
     assert_eq!(
